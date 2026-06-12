@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>網頁版非對稱競技遊戲</title>
+    <style>
+        body { font-family: sans-serif; background: #222; color: #fff; text-align: center; }
+        #lobby, #game-room { margin: 20px auto; width: 800px; background: #333; padding: 20px; border-radius: 8px; }
+        .hidden { display: none; }
+        canvas { background: #111; border: 4px solid #555; display: block; margin: 10px auto; }
+        ul { list-style: none; padding: 0; }
+        li { background: #444; margin: 5px; padding: 10px; border-radius: 4px; display: flex; justify-content: space-between; }
+        button { cursor: pointer; padding: 5px 10px; }
+    </style>
+    <script src="/socket.io/socket.io.js"></script>
+</head>
+<body>
+
+    <h1>第五網頁人格 👻</h1>
+
+    <div id="lobby">
+        <h3>遊戲大廳</h3>
+        <input type="text" id="room-input" placeholder="輸入房間名稱">
+        <button onclick="createRoom()">創建房間</button>
+        <h4>可加入的房間列表：</h4>
+        <ul id="room-list"></ul>
+    </div>
+
+    <div id="game-room" class="hidden">
+        <h3 id="room-title">房間: </h3>
+        <div id="lobby-controls">
+            <h4>準備中的玩家：</h4>
+            <ul id="player-list"></ul>
+            <button id="start-btn" onclick="startGame()">開始遊戲</button>
+        </div>
+        
+        <canvas id="gameCanvas" width="800" height="600" class="hidden"></canvas>
+        <div id="game-ui" class="hidden">
+            <p>🔧 操作說明: 使用 WASD 或 方向鍵 移動。站在綠色圈圈內會自動解碼。</p>
+            <p id="role-tag" style="font-size: 20px; font-weight: bold;"></p>
+        </div>
+    </div>
+
+    <script>
+        const socket = io();
+        let myId = null;
+        let currentRoom = null;
+        let keys = {};
+        
+        // 靜態固定 5 個綠色圈圈（密碼機）的位置
+        const circles = [
+            {x: 150, y: 150, r: 40},
+            {x: 650, y: 150, r: 40},
+            {x: 400, y: 300, r: 40},
+            {x: 150, y: 450, r: 40},
+            {x: 650, y: 450, r: 40}
+        ];
+        // 大門位置
+        const escapeGate = {x: 400, y: 30, w: 100, h: 20};
+
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        socket.on('connect', () => { myId = socket.id; });
+
+        // 接收大廳列表
+        socket.on('update_room_list', (rooms) => {
+            const list = document.getElementById('room-list');
+            list.innerHTML = '';
+            rooms.forEach(r => {
+                if(r.status === 'lobby') {
+                    list.innerHTML += `<li>房間: ${r.id} (${r.playerLength}人) <button onclick="joinRoom('${r.id}')">加入</button></li>`;
+                }
+            });
+        });
+
+        // 接收房間內部資訊
+        socket.on('room_info', (room) => {
+            currentRoom = room;
+            document.getElementById('lobby').classList.add('hidden');
+            document.getElementById('game-room').classList.remove('hidden');
+            document.getElementById('room-title').innerText = `房間: ${room.id}`;
+            
+            const pList = document.getElementById('player-list');
+            pList.innerHTML = '';
+            Object.keys(room.players).forEach(id => {
+                pList.innerHTML += `<li>玩家: ${id === myId ? id + ' (你)' : id}</li>`;
+            });
+        });
+
+        // 遊戲正式開始
+        socket.on('game_started', (room) => {
+            currentRoom = room;
+            document.getElementById('lobby-controls').classList.add('hidden');
+            canvas.classList.remove('hidden');
+            document.getElementById('game-ui').classList.remove('hidden');
+            
+            let myRole = room.players[myId].role;
+            let roleTag = document.getElementById('role-tag');
+            roleTag.innerText = myRole === 'hunter' ? '你是【鬼】！去抓到所有人！' : '你是【人類】！快修好5個綠圈逃跑！';
+            roleTag.style.color = myRole === 'hunter' ? '#ff4444' : '#44ff44';
+
+            // 啟動遊戲主迴圈
+            setInterval(gameLoop, 1000 / 60);
+        });
+
+        socket.on('room_state_update', (room) => { currentRoom = room; });
+        socket.on('error_msg', (msg) => { alert(msg); });
+        socket.on('game_over', (msg) => { alert(msg); window.location.reload(); });
+
+        // 大廳功能函式
+        function createRoom() {
+            const name = document.getElementById('room-input').value;
+            if(name) socket.emit('create_room', name);
+        }
+        function joinRoom(name) { socket.emit('join_room', name); }
+        function startGame() { socket.emit('start_game'); }
+
+        // 監聽鍵盤
+        window.addEventListener('keydown', e => keys[e.key.toLowerCase()] = true);
+        window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+
+        // 遊戲主邏輯迴圈
+        function gameLoop() {
+            if (!currentRoom || !currentRoom.players[myId]) return;
+            let me = currentRoom.players[myId];
+            
+            if (me.isCaught) {
+                ctx.fillStyle = "white";
+                ctx.font = "30px sans-serif";
+                ctx.fillText("你被抓到了！觀戰中...", 250, 300);
+                return; 
+            }
+
+            // 1. 移動邏輯
+            let speed = me.role === 'hunter' ? 4 : 3; // 鬼走得比人類快一點
+            let dx = 0, dy = 0;
+            if (keys['w'] || keys['arrowup']) dy = -speed;
+            if (keys['s'] || keys['arrowdown']) dy = speed;
+            if (keys['a'] || keys['arrowleft']) dx = -speed;
+            if (keys['d'] || keys['arrowright']) dx = speed;
+
+            me.x = Math.max(15, Math.min(canvas.width - 15, me.x + dx));
+            me.y = Math.max(15, Math.min(canvas.height - 15, me.y + dy));
+
+            // 2. 檢查是否在綠圈內修機 (只限人類)
+            let repairingIndex = null;
+            if (me.role === 'survivor') {
+                circles.forEach((c, idx) => {
+                    let dist = Math.hypot(me.x - c.x, me.y - c.y);
+                    if (dist < c.r && currentRoom.progress[idx] < 100) {
+                        repairingIndex = idx;
+                    }
+                });
+            }
+
+            // 3. 鬼抓人判定 (由鬼的客戶端發起判定比較靈敏)
+            if (me.role === 'hunter') {
+                Object.values(currentRoom.players).forEach(p => {
+                    if (p.role === 'survivor' && !p.isCaught) {
+                        let dist = Math.hypot(me.x - p.x, me.y - p.y);
+                        if (dist < 25) { // 觸碰距離
+                            socket.emit('hit_player', p.id);
+                        }
+                    }
+                });
+            }
+
+            // 4. 檢查人類是否逃脫
+            let allDone = currentRoom.progress.every(p => p >= 100);
+            if (me.role === 'survivor' && allDone) {
+                if (me.x > escapeGate.x && me.x < escapeGate.x + escapeGate.w && me.y > escapeGate.y && me.y < escapeGate.y + escapeGate.h) {
+                    socket.emit('escape_player');
+                    alert('你成功逃脫了！');
+                    return;
+                }
+            }
+
+            // 將自己的最新狀態傳給後端
+            socket.emit('player_move', { x: me.x, y: me.y, repairingIndex: repairingIndex });
+
+            // 5. 繪製畫面
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // 繪製 5 個密碼機圈圈
+            circles.forEach((c, idx) => {
+                let prog = currentRoom.progress[idx];
+                ctx.beginPath();
+                ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+                ctx.strokeStyle = prog >= 100 ? '#44ff44' : '#00aa00';
+                ctx.lineWidth = 4;
+                ctx.stroke();
+                
+                // 顯示進度文字
+                ctx.fillStyle = '#fff';
+                ctx.font = '12px sans-serif';
+                ctx.fillText(`${Math.floor(prog)}%`, c.x - 12, c.y + 4);
+            });
+
+            // 繪製逃生大門 (全破才亮燈)
+            ctx.fillStyle = allDone ? '#44ff44' : '#555555';
+            ctx.fillRect(escapeGate.x, escapeGate.y, escapeGate.w, escapeGate.h);
+            ctx.fillStyle = '#fff';
+            ctx.fillText(allDone ? "【大門已開，快逃！】" : "大門 (未通電)", escapeGate.x + 10, escapeGate.y - 5);
+
+            // 繪製所有玩家
+            Object.values(currentRoom.players).forEach(p => {
+                if (p.isCaught) return;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, 15, 0, Math.PI * 2);
+                ctx.fillStyle = p.role === 'hunter' ? '#ff4444' : (p.id === myId ? '#4444ff' : '#ffffff');
+                ctx.fill();
+                ctx.closePath();
+            });
+        }
+    </script>
+</body>
+</html>
